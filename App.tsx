@@ -3,9 +3,12 @@ import {
   ActivityIndicator,
   Alert,
   Image,
+  LayoutChangeEvent,
+  PanResponder,
   Platform,
   SafeAreaView,
   ScrollView,
+  Share,
   StyleSheet,
   Text,
   TextInput,
@@ -16,13 +19,20 @@ import {
 import { StatusBar } from "expo-status-bar";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import * as ImagePicker from "expo-image-picker";
+import { manipulateAsync, SaveFormat } from "expo-image-manipulator";
 import * as FileSystem from "expo-file-system";
 import * as Clipboard from "expo-clipboard";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { DetectedPlate, scanImageWithMlKit } from "./services/plateOcr";
+import {
+  buildPlateFromManualEdit,
+  DetectedPlate,
+  scanImageWithMlKit,
+} from "./services/plateOcr";
 
 const HISTORY_STORAGE_KEY = "@mlkit_plate_history_v1";
 const MAX_HISTORY = 50;
+
+type ScanSource = "Live Camera" | "Full Photo" | "Draw-to-Focus";
 
 interface HistoryEntry {
   id: string;
@@ -30,13 +40,44 @@ interface HistoryEntry {
   stateName: string;
   scannedAt: string;
   latencyMs: number;
-  source: "Live Camera" | "Photo";
+  source: ScanSource;
+}
+
+interface DrawPoint {
+  x: number;
+  y: number;
+}
+
+interface DrawnRegion {
+  id: string;
+  points: DrawPoint[];
+  box: { x: number; y: number; w: number; h: number };
+  matchedPlate?: string;
 }
 
 function formatTime(date: Date): string {
   const time = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const day = date.toLocaleDateString([], { day: "2-digit", month: "short" });
-  return `${time} • ${day}`;
+  return `${time} \u2022 ${day}`;
+}
+
+function getBoundingBox(pts: DrawPoint[]): { x: number; y: number; w: number; h: number } {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const p of pts) {
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return {
+    x: minX,
+    y: minY,
+    w: Math.max(1, maxX - minX),
+    h: Math.max(1, maxY - minY),
+  };
 }
 
 export default function App() {
@@ -44,17 +85,57 @@ export default function App() {
   const [permission, requestPermission] = useCameraPermissions();
   const cameraRef = useRef<CameraView | null>(null);
 
+  const [scrollEnabled, setScrollEnabled] = useState<boolean>(true);
   const [liveActive, setLiveActive] = useState<boolean>(true);
   const [torchOn, setTorchOn] = useState<boolean>(false);
-  const [lastLatencyMs, setLastLatencyMs] = useState<number | null>(null);
-  const [detectedPlates, setDetectedPlates] = useState<DetectedPlate[]>([]);
+
+  // Photo & Draw-to-Focus state
   const [photoUri, setPhotoUri] = useState<string | null>(null);
+  const [imageDims, setImageDims] = useState<{ width: number; height: number } | null>(null);
+  const [canvasLayout, setCanvasLayout] = useState<{ width: number; height: number }>({
+    width: 320,
+    height: 280,
+  });
+  const [drawEnabled, setDrawEnabled] = useState<boolean>(true);
+  const [activeStroke, setActiveStroke] = useState<DrawPoint[]>([]);
+  const [drawnRegions, setDrawnRegions] = useState<DrawnRegion[]>([]);
+
+  // Output & Interactive Card state
+  const [lastLatencyMs, setLastLatencyMs] = useState<number | null>(null);
+  const [lastSource, setLastSource] = useState<ScanSource>("Live Camera");
+  const [detectedPlates, setDetectedPlates] = useState<DetectedPlate[]>([]);
+  const [rawLines, setRawLines] = useState<string[]>([]);
+  const [showRawInspector, setShowRawInspector] = useState<boolean>(false);
+  const [editingIndex, setEditingIndex] = useState<number | null>(null);
+  const [editDraft, setEditDraft] = useState<string>("");
+
   const [isBusy, setIsBusy] = useState<boolean>(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [historyQuery, setHistoryQuery] = useState<string>("");
 
   const lastRecordedRef = useRef<{ plate: string; ts: number }>({ plate: "", ts: 0 });
+  const strokeRef = useRef<DrawPoint[]>([]);
+  const drawEnabledRef = useRef<boolean>(drawEnabled);
+  const photoUriRef = useRef<string | null>(photoUri);
+  const imageDimsRef = useRef<{ width: number; height: number } | null>(imageDims);
+  const canvasLayoutRef = useRef<{ width: number; height: number }>(canvasLayout);
+
+  useEffect(() => {
+    drawEnabledRef.current = drawEnabled;
+  }, [drawEnabled]);
+
+  useEffect(() => {
+    photoUriRef.current = photoUri;
+  }, [photoUri]);
+
+  useEffect(() => {
+    imageDimsRef.current = imageDims;
+  }, [imageDims]);
+
+  useEffect(() => {
+    canvasLayoutRef.current = canvasLayout;
+  }, [canvasLayout]);
 
   useEffect(() => {
     AsyncStorage.getItem(HISTORY_STORAGE_KEY)
@@ -75,7 +156,7 @@ export default function App() {
   const recordMatches = async (
     plates: DetectedPlate[],
     latencyMs: number,
-    source: "Live Camera" | "Photo"
+    source: ScanSource
   ) => {
     if (!plates.length) return;
     const primary = plates[0];
@@ -130,6 +211,8 @@ export default function App() {
               setLastLatencyMs(res.latencyMs);
               if (res.plates.length > 0) {
                 setDetectedPlates(res.plates);
+                setRawLines(res.rawLines);
+                setLastSource("Live Camera");
                 await recordMatches(res.plates, res.latencyMs, "Live Camera");
               }
             }
@@ -153,8 +236,14 @@ export default function App() {
 
   const handleNewScan = () => {
     setDetectedPlates([]);
+    setRawLines([]);
     setPhotoUri(null);
+    setImageDims(null);
+    setDrawnRegions([]);
+    setActiveStroke([]);
     setLastLatencyMs(null);
+    setEditingIndex(null);
+    setShowRawInspector(false);
     setCopiedId(null);
     lastRecordedRef.current = { plate: "", ts: 0 };
     if (mode === "live") {
@@ -162,28 +251,218 @@ export default function App() {
     }
   };
 
-  const analyzePhotoUri = async (uri: string) => {
+  const handleFreezeFrameForDraw = async () => {
+    if (!cameraRef.current) return;
+    try {
+      const snap = await cameraRef.current.takePictureAsync({
+        quality: 0.9,
+        skipProcessing: true,
+      });
+      if (snap?.uri) {
+        setTorchOn(false);
+        setMode("photo");
+        setDrawEnabled(true);
+        setDrawnRegions([]);
+        setActiveStroke([]);
+        setDetectedPlates([]);
+        setPhotoUri(snap.uri);
+        if (snap.width && snap.height) {
+          setImageDims({ width: snap.width, height: snap.height });
+        } else {
+          Image.getSize(
+            snap.uri,
+            (w, h) => setImageDims({ width: w, height: h }),
+            () => {}
+          );
+        }
+      }
+    } catch {
+      Alert.alert("Capture Error", "Unable to capture frame right now.");
+    }
+  };
+
+  const analyzeFullPhoto = async (
+    uri: string,
+    knownDims?: { width: number; height: number }
+  ) => {
     setPhotoUri(uri);
+    setDrawnRegions([]);
+    setActiveStroke([]);
     setDetectedPlates([]);
+    setRawLines([]);
+    setEditingIndex(null);
     setIsBusy(true);
+
+    if (knownDims) {
+      setImageDims(knownDims);
+    } else {
+      Image.getSize(
+        uri,
+        (w, h) => setImageDims({ width: w, height: h }),
+        () => {}
+      );
+    }
+
     try {
       const res = await scanImageWithMlKit(uri);
       setLastLatencyMs(res.latencyMs);
+      setLastSource("Full Photo");
+      setRawLines(res.rawLines);
+
       if (res.plates.length === 0) {
         const previewRaw = res.rawLines.slice(0, 5).join(" | ") || "none";
         Alert.alert(
-          "No Indian Plate Matched",
-          `ML Kit (${res.latencyMs}ms) read: ${previewRaw}\n\nTry a clearer photo with the number plate in focus.`
+          "No Plate Matched Yet",
+          `ML Kit (${res.latencyMs}ms) read: ${previewRaw}\n\nTip: Draw a circle around the number plate with your finger to zoom-scan it directly.`
         );
         return;
       }
       setDetectedPlates(res.plates);
-      await recordMatches(res.plates, res.latencyMs, "Photo");
+      await recordMatches(res.plates, res.latencyMs, "Full Photo");
     } catch (err: any) {
       Alert.alert("Scan Error", err?.message || "Failed to analyze photo.");
     } finally {
       setIsBusy(false);
     }
+  };
+
+  const scanDrawnRegion = async (region: DrawnRegion) => {
+    const uri = photoUriRef.current;
+    const dims = imageDimsRef.current;
+    const layout = canvasLayoutRef.current;
+    if (!uri || !dims || layout.width <= 0 || layout.height <= 0) return;
+
+    // Map screen coordinates inside resizeMode="contain" canvas to actual image pixels
+    const scale = Math.min(layout.width / dims.width, layout.height / dims.height);
+    const renderedW = dims.width * scale;
+    const renderedH = dims.height * scale;
+    const offsetX = (layout.width - renderedW) / 2;
+    const offsetY = (layout.height - renderedH) / 2;
+
+    const minX = Math.max(offsetX, Math.min(offsetX + renderedW, region.box.x));
+    const maxX = Math.max(offsetX, Math.min(offsetX + renderedW, region.box.x + region.box.w));
+    const minY = Math.max(offsetY, Math.min(offsetY + renderedH, region.box.y));
+    const maxY = Math.max(offsetY, Math.min(offsetY + renderedH, region.box.y + region.box.h));
+
+    const rawW = (maxX - minX) / scale;
+    const rawH = (maxY - minY) / scale;
+    if (rawW < 24 || rawH < 14) return;
+
+    // Add 18% horizontal & 24% vertical margin so tight circles never clip edge characters
+    const padX = rawW * 0.18;
+    const padY = rawH * 0.24;
+    const originX = Math.max(0, Math.floor((minX - offsetX) / scale - padX));
+    const originY = Math.max(0, Math.floor((minY - offsetY) / scale - padY));
+    const cropW = Math.min(dims.width - originX, Math.ceil(rawW + padX * 2));
+    const cropH = Math.min(dims.height - originY, Math.ceil(rawH + padY * 2));
+
+    setIsBusy(true);
+    setEditingIndex(null);
+    try {
+      const cropped = await manipulateAsync(
+        uri,
+        [{ crop: { originX, originY, width: cropW, height: cropH } }],
+        { compress: 0.95, format: SaveFormat.JPEG }
+      );
+
+      const res = await scanImageWithMlKit(cropped.uri);
+      FileSystem.deleteAsync(cropped.uri, { idempotent: true }).catch(() => {});
+
+      setLastLatencyMs(res.latencyMs);
+      setLastSource("Draw-to-Focus");
+      setRawLines(res.rawLines);
+
+      if (res.plates.length === 0) {
+        const previewRaw = res.rawLines.slice(0, 4).join(" | ") || "none";
+        Alert.alert(
+          "No Plate Found in Circle",
+          `Cropped OCR (${res.latencyMs}ms) read: ${previewRaw}\n\nTry drawing a slightly wider circle around the plate.`
+        );
+        return;
+      }
+
+      const primaryPlate = res.plates[0].formatted;
+      setDrawnRegions((prev) =>
+        prev.map((r) => (r.id === region.id ? { ...r, matchedPlate: primaryPlate } : r))
+      );
+
+      setDetectedPlates((prev) => {
+        const map = new Map<string, DetectedPlate>();
+        prev.forEach((p) => map.set(p.formatted, p));
+        res.plates.forEach((p) => map.set(p.formatted, p));
+        return Array.from(map.values());
+      });
+
+      await recordMatches(res.plates, res.latencyMs, "Draw-to-Focus");
+    } catch (err: any) {
+      Alert.alert("Crop Scan Error", err?.message || "Failed to scan circled region.");
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const panResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () =>
+        drawEnabledRef.current && photoUriRef.current !== null,
+      onMoveShouldSetPanResponder: () =>
+        drawEnabledRef.current && photoUriRef.current !== null,
+      onPanResponderGrant: (evt) => {
+        setScrollEnabled(false);
+        const { locationX, locationY } = evt.nativeEvent;
+        const startPt = { x: locationX, y: locationY };
+        strokeRef.current = [startPt];
+        setActiveStroke([startPt]);
+      },
+      onPanResponderMove: (evt) => {
+        const { locationX, locationY } = evt.nativeEvent;
+        const pts = strokeRef.current;
+        const last = pts[pts.length - 1];
+        if (!last || Math.hypot(locationX - last.x, locationY - last.y) >= 6) {
+          const nextPts = [...pts, { x: locationX, y: locationY }];
+          strokeRef.current = nextPts;
+          setActiveStroke(nextPts);
+        }
+      },
+      onPanResponderRelease: () => {
+        setScrollEnabled(true);
+        const pts = strokeRef.current;
+        strokeRef.current = [];
+        setActiveStroke([]);
+
+        if (pts.length >= 3) {
+          const box = getBoundingBox(pts);
+          if (box.w >= 18 && box.h >= 12) {
+            const newRegion: DrawnRegion = {
+              id: `${Date.now()}`,
+              points: pts,
+              box,
+            };
+            setDrawnRegions((prev) => [...prev, newRegion]);
+            scanDrawnRegion(newRegion);
+          }
+        }
+      },
+      onPanResponderTerminate: () => {
+        setScrollEnabled(true);
+        strokeRef.current = [];
+        setActiveStroke([]);
+      },
+    })
+  ).current;
+
+  const handleCanvasLayout = (e: LayoutChangeEvent) => {
+    const { width, height } = e.nativeEvent.layout;
+    setCanvasLayout({ width, height });
+  };
+
+  const handleRemoveDrawnRegion = (id: string) => {
+    setDrawnRegions((prev) => prev.filter((r) => r.id !== id));
+  };
+
+  const handleClearCircles = () => {
+    setDrawnRegions([]);
+    setActiveStroke([]);
   };
 
   const handlePickPhoto = async () => {
@@ -197,7 +476,10 @@ export default function App() {
       quality: 1,
     });
     if (!res.canceled && res.assets?.[0]) {
-      await analyzePhotoUri(res.assets[0].uri);
+      const asset = res.assets[0];
+      const dims =
+        asset.width && asset.height ? { width: asset.width, height: asset.height } : undefined;
+      await analyzeFullPhoto(asset.uri, dims);
     }
   };
 
@@ -212,8 +494,33 @@ export default function App() {
       quality: 1,
     });
     if (!res.canceled && res.assets?.[0]) {
-      await analyzePhotoUri(res.assets[0].uri);
+      const asset = res.assets[0];
+      const dims =
+        asset.width && asset.height ? { width: asset.width, height: asset.height } : undefined;
+      await analyzeFullPhoto(asset.uri, dims);
     }
+  };
+
+  const handleStartEdit = (idx: number, currentFormatted: string) => {
+    setEditingIndex(idx);
+    setEditDraft(currentFormatted);
+  };
+
+  const handleSaveEdit = async (idx: number) => {
+    const updatedPlate = buildPlateFromManualEdit(editDraft);
+    setDetectedPlates((prev) =>
+      prev.map((item, i) => (i === idx ? updatedPlate : item))
+    );
+    setEditingIndex(null);
+    await recordMatches([updatedPlate], lastLatencyMs ?? 0, lastSource);
+  };
+
+  const handleSharePlate = async (plate: DetectedPlate) => {
+    try {
+      await Share.share({
+        message: `Vehicle Plate: ${plate.formatted} (${plate.stateName})\nCompact: ${plate.compact}\nScanned Offline via Plate Scanner`,
+      });
+    } catch {}
   };
 
   const handleCopy = async (text: string, id: string) => {
@@ -261,6 +568,7 @@ export default function App() {
     );
   }, [history, historyQuery]);
 
+  const activeStrokeBox = activeStroke.length >= 2 ? getBoundingBox(activeStroke) : null;
   const hasActiveScan = detectedPlates.length > 0 || photoUri !== null;
 
   return (
@@ -268,6 +576,7 @@ export default function App() {
       <StatusBar style="dark" />
       <ScrollView
         contentContainerStyle={styles.container}
+        scrollEnabled={scrollEnabled}
         keyboardShouldPersistTaps="handled"
         bounces={false}
       >
@@ -275,7 +584,7 @@ export default function App() {
           <View style={styles.headerTextWrap}>
             <Text style={styles.title}>Offline Plate Scanner</Text>
             <Text style={styles.subtitle}>
-              100% On-Device • Bundled ML Kit • Zero Server Calls
+              100% On-Device {"\u2022"} Bundled ML Kit {"\u2022"} Zero Server Calls
             </Text>
           </View>
           {hasActiveScan && (
@@ -303,7 +612,7 @@ export default function App() {
             }}
           >
             <Text style={[styles.tabText, mode === "photo" && styles.tabTextActive]}>
-              Photo Upload
+              Photo & Draw-to-Focus
             </Text>
           </TouchableOpacity>
         </View>
@@ -345,7 +654,7 @@ export default function App() {
                     onPress={() => setLiveActive((v) => !v)}
                   >
                     <Text style={styles.camPillText}>
-                      {liveActive ? "Auto-Scan: ON" : "Paused"}
+                      {liveActive ? "Auto: ON" : "Paused"}
                     </Text>
                   </TouchableOpacity>
                   <TouchableOpacity
@@ -359,9 +668,15 @@ export default function App() {
                       {torchOn ? "Flash: ON" : "Flash: OFF"}
                     </Text>
                   </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.camPill, styles.pillBlue]}
+                    onPress={handleFreezeFrameForDraw}
+                  >
+                    <Text style={styles.camPillText}>Freeze & Draw</Text>
+                  </TouchableOpacity>
                   {lastLatencyMs !== null && (
                     <View style={styles.latencyBadge}>
-                      <Text style={styles.latencyText}>{lastLatencyMs} ms</Text>
+                      <Text style={styles.latencyText}>{lastLatencyMs}ms</Text>
                     </View>
                   )}
                 </View>
@@ -370,18 +685,131 @@ export default function App() {
           </View>
         ) : (
           <View>
-            <View style={styles.photoCard}>
+            {photoUri && (
+              <View style={styles.drawToolbar}>
+                <TouchableOpacity
+                  style={[
+                    styles.toolChip,
+                    drawEnabled ? styles.toolChipActive : styles.toolChipInactive,
+                  ]}
+                  onPress={() => setDrawEnabled((v) => !v)}
+                >
+                  <Text
+                    style={[
+                      styles.toolChipText,
+                      drawEnabled && styles.toolChipTextActive,
+                    ]}
+                  >
+                    {drawEnabled ? "Draw to Focus: ON" : "Draw to Focus: OFF"}
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[styles.toolChip, styles.toolChipInactive]}
+                  onPress={() => analyzeFullPhoto(photoUri, imageDims ?? undefined)}
+                  disabled={isBusy}
+                >
+                  <Text style={styles.toolChipText}>Full Scan</Text>
+                </TouchableOpacity>
+
+                {drawnRegions.length > 0 && (
+                  <TouchableOpacity
+                    style={[styles.toolChip, styles.toolChipDanger]}
+                    onPress={handleClearCircles}
+                  >
+                    <Text style={styles.toolChipDangerText}>
+                      Clear ({drawnRegions.length})
+                    </Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+            )}
+
+            <View
+              style={styles.photoCard}
+              onLayout={handleCanvasLayout}
+              {...panResponder.panHandlers}
+            >
               {photoUri ? (
-                <Image source={{ uri: photoUri }} style={styles.photoPreview} resizeMode="contain" />
+                <>
+                  <Image
+                    source={{ uri: photoUri }}
+                    style={styles.photoPreview}
+                    resizeMode="contain"
+                  />
+
+                  {/* Completed Draw-to-Focus Bounding Boxes */}
+                  {drawnRegions.map((reg) => (
+                    <View
+                      key={reg.id}
+                      style={[
+                        styles.drawnBox,
+                        {
+                          left: reg.box.x,
+                          top: reg.box.y,
+                          width: reg.box.w,
+                          height: reg.box.h,
+                        },
+                      ]}
+                    >
+                      {reg.matchedPlate && (
+                        <View style={styles.drawnTag}>
+                          <Text style={styles.drawnTagText}>{reg.matchedPlate}</Text>
+                        </View>
+                      )}
+                      <TouchableOpacity
+                        style={styles.drawnCloseBtn}
+                        onPress={() => handleRemoveDrawnRegion(reg.id)}
+                      >
+                        <Text style={styles.drawnCloseText}>{"\u2715"}</Text>
+                      </TouchableOpacity>
+                    </View>
+                  ))}
+
+                  {/* Live Finger Stroke Trail & Selection Box */}
+                  {activeStroke.map((pt, idx) => (
+                    <View
+                      key={`pt-${idx}`}
+                      pointerEvents="none"
+                      style={[
+                        styles.strokeDot,
+                        { left: pt.x - 3, top: pt.y - 3 },
+                      ]}
+                    />
+                  ))}
+                  {activeStrokeBox && (
+                    <View
+                      pointerEvents="none"
+                      style={[
+                        styles.activeDrawBox,
+                        {
+                          left: activeStrokeBox.x,
+                          top: activeStrokeBox.y,
+                          width: activeStrokeBox.w,
+                          height: activeStrokeBox.h,
+                        },
+                      ]}
+                    />
+                  )}
+
+                  {drawEnabled && drawnRegions.length === 0 && activeStroke.length === 0 && (
+                    <View style={styles.drawHintPill} pointerEvents="none">
+                      <Text style={styles.drawHintText}>
+                        Circle any number plate with your finger to focus-scan
+                      </Text>
+                    </View>
+                  )}
+                </>
               ) : (
                 <View style={styles.permBox}>
-                  <Text style={styles.permTitle}>Test Any Vehicle Photo</Text>
+                  <Text style={styles.permTitle}>Upload & Draw-to-Focus</Text>
                   <Text style={styles.permSub}>
-                    Pick a gallery image or capture a photo to detect all plates instantly.
+                    Pick a vehicle photo or take one, then circle any plate with your finger for zoomed OCR.
                   </Text>
                 </View>
               )}
             </View>
+
             <View style={styles.row}>
               <TouchableOpacity
                 style={[styles.actionBtn, styles.primaryBtn]}
@@ -404,10 +832,11 @@ export default function App() {
         {isBusy && (
           <View style={styles.statusRow}>
             <ActivityIndicator size="small" color="#1D4ED8" />
-            <Text style={styles.statusText}>Scanning image offline...</Text>
+            <Text style={styles.statusText}>Running offline ML Kit OCR...</Text>
           </View>
         )}
 
+        {/* Interactive Output Cards */}
         {detectedPlates.length > 0 && (
           <View style={styles.resultsSection}>
             <View style={styles.resultsHeader}>
@@ -415,38 +844,169 @@ export default function App() {
                 {detectedPlates.length}{" "}
                 {detectedPlates.length === 1 ? "PLATE DETECTED" : "PLATES DETECTED"}
               </Text>
-              {lastLatencyMs !== null && (
-                <Text style={styles.speedTag}>OCR: {lastLatencyMs} ms</Text>
-              )}
+              <View style={styles.metaBadgeRow}>
+                <Text style={styles.sourceTag}>{lastSource}</Text>
+                {lastLatencyMs !== null && (
+                  <Text style={styles.speedTag}>{lastLatencyMs} ms</Text>
+                )}
+              </View>
             </View>
 
             {detectedPlates.map((plate, idx) => {
-              const cardId = `active-${idx}`;
-              const isCopied = copiedId === cardId;
+              const formattedId = `fmt-${idx}`;
+              const compactId = `cmp-${idx}`;
+              const isEditing = editingIndex === idx;
+
               return (
-                <TouchableOpacity
-                  key={plate.formatted}
-                  activeOpacity={0.85}
-                  onPress={() => handleCopy(plate.formatted, cardId)}
-                  style={styles.hsrpCard}
-                >
-                  <View style={styles.hsrpBand}>
-                    <View style={styles.hsrpRing} />
-                    <Text style={styles.hsrpInd}>IND</Text>
+                <View key={`${plate.formatted}-${idx}`} style={styles.interactiveCard}>
+                  {/* HSRP Visual Plate Header */}
+                  <TouchableOpacity
+                    activeOpacity={0.85}
+                    onPress={() => handleCopy(plate.formatted, formattedId)}
+                    style={styles.hsrpTopRow}
+                  >
+                    <View style={styles.hsrpBand}>
+                      <View style={styles.hsrpRing} />
+                      <Text style={styles.hsrpInd}>IND</Text>
+                    </View>
+                    <View style={styles.hsrpBody}>
+                      {isEditing ? (
+                        <View style={styles.editRow}>
+                          <TextInput
+                            style={styles.editInput}
+                            value={editDraft}
+                            onChangeText={setEditDraft}
+                            autoCapitalize="characters"
+                            autoFocus
+                          />
+                          <TouchableOpacity
+                            style={styles.saveEditBtn}
+                            onPress={() => handleSaveEdit(idx)}
+                          >
+                            <Text style={styles.saveEditText}>Save</Text>
+                          </TouchableOpacity>
+                        </View>
+                      ) : (
+                        <>
+                          <Text
+                            style={styles.hsrpPlate}
+                            numberOfLines={1}
+                            adjustsFontSizeToFit
+                          >
+                            {plate.formatted}
+                          </Text>
+                          <Text style={styles.hsrpMeta}>
+                            {plate.stateName} {"\u2022"}{" "}
+                            {plate.isBharatSeries ? "Bharat (BH) Series" : "HSRP Format"}
+                          </Text>
+                        </>
+                      )}
+                    </View>
+                  </TouchableOpacity>
+
+                  {/* Interactive Segment Breakdown Chips */}
+                  <View style={styles.segmentRow}>
+                    <View style={styles.segmentChip}>
+                      <Text style={styles.segmentLabel}>
+                        {plate.isBharatSeries ? "YEAR" : "STATE"}
+                      </Text>
+                      <Text style={styles.segmentValue}>{plate.stateCode}</Text>
+                    </View>
+                    <View style={styles.segmentChip}>
+                      <Text style={styles.segmentLabel}>
+                        {plate.isBharatSeries ? "SERIES" : "RTO"}
+                      </Text>
+                      <Text style={styles.segmentValue}>{plate.rtoCode}</Text>
+                    </View>
+                    <View style={styles.segmentChip}>
+                      <Text style={styles.segmentLabel}>CODE</Text>
+                      <Text style={styles.segmentValue}>{plate.series}</Text>
+                    </View>
+                    <View style={styles.segmentChip}>
+                      <Text style={styles.segmentLabel}>NUMBER</Text>
+                      <Text style={styles.segmentValue}>{plate.regNumber}</Text>
+                    </View>
                   </View>
-                  <View style={styles.hsrpBody}>
-                    <Text style={styles.hsrpPlate} numberOfLines={1} adjustsFontSizeToFit>
-                      {plate.formatted}
-                    </Text>
-                    <Text style={[styles.hsrpMeta, isCopied && styles.copiedMeta]}>
-                      {isCopied
-                        ? `${plate.stateName} • Copied!`
-                        : `${plate.stateName} • Tap to copy`}
-                    </Text>
+
+                  {/* Interactive Action Bar */}
+                  <View style={styles.cardActionsBar}>
+                    <TouchableOpacity
+                      style={[
+                        styles.cardActionBtn,
+                        copiedId === formattedId && styles.cardActionBtnSuccess,
+                      ]}
+                      onPress={() => handleCopy(plate.formatted, formattedId)}
+                    >
+                      <Text
+                        style={[
+                          styles.cardActionText,
+                          copiedId === formattedId && styles.cardActionTextSuccess,
+                        ]}
+                      >
+                        {copiedId === formattedId ? "Copied!" : "Copy Plate"}
+                      </Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      style={[
+                        styles.cardActionBtn,
+                        copiedId === compactId && styles.cardActionBtnSuccess,
+                      ]}
+                      onPress={() => handleCopy(plate.compact, compactId)}
+                    >
+                      <Text
+                        style={[
+                          styles.cardActionText,
+                          copiedId === compactId && styles.cardActionTextSuccess,
+                        ]}
+                      >
+                        {copiedId === compactId ? "Copied!" : plate.compact}
+                      </Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      style={styles.cardActionBtn}
+                      onPress={() =>
+                        isEditing
+                          ? setEditingIndex(null)
+                          : handleStartEdit(idx, plate.formatted)
+                      }
+                    >
+                      <Text style={styles.cardActionText}>
+                        {isEditing ? "Cancel" : "Edit"}
+                      </Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      style={styles.cardActionBtn}
+                      onPress={() => handleSharePlate(plate)}
+                    >
+                      <Text style={styles.cardActionText}>Share</Text>
+                    </TouchableOpacity>
                   </View>
-                </TouchableOpacity>
+                </View>
               );
             })}
+
+            {rawLines.length > 0 && (
+              <View style={styles.rawInspectorWrap}>
+                <TouchableOpacity
+                  onPress={() => setShowRawInspector((v) => !v)}
+                  style={styles.rawToggleRow}
+                >
+                  <Text style={styles.rawToggleText}>
+                    {showRawInspector
+                      ? "Hide Raw ML Kit OCR Output \u25B2"
+                      : `Inspect Raw ML Kit OCR Output (${rawLines.length} lines) \u25BC`}
+                  </Text>
+                </TouchableOpacity>
+                {showRawInspector && (
+                  <View style={styles.rawBox}>
+                    <Text style={styles.rawLineText}>{rawLines.join("  |  ")}</Text>
+                  </View>
+                )}
+              </View>
+            )}
 
             <TouchableOpacity
               style={styles.newScanFullBtn}
@@ -492,7 +1052,7 @@ export default function App() {
             <View style={styles.emptyHistoryBox}>
               <Text style={styles.emptyHistoryTitle}>No Scans Recorded Yet</Text>
               <Text style={styles.emptyHistorySub}>
-                Scanned vehicle plates from Live Camera or Photo Upload will appear here automatically.
+                Scanned vehicle plates from Live Camera, Photo Upload, or Draw-to-Focus will appear here automatically.
               </Text>
             </View>
           ) : filteredHistory.length === 0 ? (
@@ -517,7 +1077,7 @@ export default function App() {
                   <View style={styles.historyBody}>
                     <Text style={styles.historyPlate}>{item.formatted}</Text>
                     <Text style={styles.historySub}>
-                      {item.stateName} • {item.source} • {item.latencyMs}ms • {item.scannedAt}
+                      {item.stateName} {"\u2022"} {item.source} {"\u2022"} {item.latencyMs}ms {"\u2022"} {item.scannedAt}
                     </Text>
                   </View>
                   <Text style={[styles.copyPill, isCopied && styles.copiedPill]}>
@@ -528,7 +1088,7 @@ export default function App() {
                     hitSlop={{ top: 10, bottom: 10, left: 8, right: 10 }}
                     style={styles.deleteItemBtn}
                   >
-                    <Text style={styles.deleteItemText}>✕</Text>
+                    <Text style={styles.deleteItemText}>{"\u2715"}</Text>
                   </TouchableOpacity>
                 </TouchableOpacity>
               );
@@ -578,11 +1138,11 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   tabBtnActive: { backgroundColor: "#FFFFFF" },
-  tabText: { fontSize: 13.5, fontWeight: "700", color: "#475569" },
+  tabText: { fontSize: 13, fontWeight: "700", color: "#475569" },
   tabTextActive: { color: "#0F172A" },
   cameraCard: {
     width: "100%",
-    height: 280,
+    height: 285,
     borderRadius: 16,
     overflow: "hidden",
     backgroundColor: "#0F172A",
@@ -625,30 +1185,60 @@ const styles = StyleSheet.create({
     right: 10,
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
+    flexWrap: "wrap",
+    gap: 6,
   },
   camPill: {
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     paddingVertical: 7,
     borderRadius: 999,
   },
   pillGreen: { backgroundColor: "#059669" },
   pillAmber: { backgroundColor: "#D97706" },
-  pillSlate: { backgroundColor: "rgba(15, 23, 42, 0.8)" },
-  camPillText: { color: "#FFFFFF", fontSize: 12, fontWeight: "700" },
+  pillBlue: { backgroundColor: "#1D4ED8" },
+  pillSlate: { backgroundColor: "rgba(15, 23, 42, 0.82)" },
+  camPillText: { color: "#FFFFFF", fontSize: 11.5, fontWeight: "700" },
   latencyBadge: {
     marginLeft: "auto",
-    backgroundColor: "rgba(15, 23, 42, 0.8)",
-    paddingHorizontal: 10,
+    backgroundColor: "rgba(15, 23, 42, 0.82)",
+    paddingHorizontal: 9,
     paddingVertical: 6,
     borderRadius: 999,
   },
-  latencyText: { color: "#34D399", fontSize: 11.5, fontWeight: "800" },
+  latencyText: { color: "#34D399", fontSize: 11, fontWeight: "800" },
+  drawToolbar: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    marginBottom: 8,
+  },
+  toolChip: {
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: 9,
+    borderWidth: 1,
+  },
+  toolChipActive: {
+    backgroundColor: "#ECFDF5",
+    borderColor: "#10B981",
+  },
+  toolChipInactive: {
+    backgroundColor: "#FFFFFF",
+    borderColor: "#CBD5E1",
+  },
+  toolChipDanger: {
+    marginLeft: "auto",
+    backgroundColor: "#FEF2F2",
+    borderColor: "#FCA5A5",
+  },
+  toolChipText: { fontSize: 12, fontWeight: "700", color: "#334155" },
+  toolChipTextActive: { color: "#047857" },
+  toolChipDangerText: { fontSize: 12, fontWeight: "700", color: "#DC2626" },
   photoCard: {
     width: "100%",
-    height: 240,
+    height: 290,
     borderRadius: 16,
-    backgroundColor: "#E2E8F0",
+    backgroundColor: "#0F172A",
     borderWidth: 1,
     borderColor: "#CBD5E1",
     overflow: "hidden",
@@ -657,9 +1247,62 @@ const styles = StyleSheet.create({
     marginBottom: 10,
   },
   photoPreview: { width: "100%", height: "100%" },
+  drawnBox: {
+    position: "absolute",
+    borderWidth: 2,
+    borderColor: "#10B981",
+    backgroundColor: "rgba(16, 185, 129, 0.14)",
+    borderRadius: 6,
+  },
+  drawnTag: {
+    position: "absolute",
+    top: -20,
+    left: -2,
+    backgroundColor: "#059669",
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 4,
+  },
+  drawnTagText: { color: "#FFFFFF", fontSize: 10, fontWeight: "800" },
+  drawnCloseBtn: {
+    position: "absolute",
+    top: -9,
+    right: -9,
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    backgroundColor: "#DC2626",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  drawnCloseText: { color: "#FFFFFF", fontSize: 10, fontWeight: "800" },
+  strokeDot: {
+    position: "absolute",
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: "#34D399",
+  },
+  activeDrawBox: {
+    position: "absolute",
+    borderWidth: 2,
+    borderStyle: "dashed",
+    borderColor: "#34D399",
+    backgroundColor: "rgba(52, 211, 153, 0.12)",
+    borderRadius: 6,
+  },
+  drawHintPill: {
+    position: "absolute",
+    bottom: 10,
+    backgroundColor: "rgba(15, 23, 42, 0.85)",
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 999,
+  },
+  drawHintText: { color: "#E2E8F0", fontSize: 11.5, fontWeight: "600" },
   permBox: { padding: 24, alignItems: "center" },
-  permTitle: { fontSize: 16, fontWeight: "700", color: "#334155", marginBottom: 4 },
-  permSub: { fontSize: 13, color: "#64748B", textAlign: "center", marginBottom: 14 },
+  permTitle: { fontSize: 16, fontWeight: "700", color: "#E2E8F0", marginBottom: 4 },
+  permSub: { fontSize: 13, color: "#94A3B8", textAlign: "center", marginBottom: 14 },
   row: { flexDirection: "row", gap: 10, marginBottom: 10 },
   actionBtn: {
     flex: 1,
@@ -683,7 +1326,7 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
   },
   statusText: { color: "#1D4ED8", fontWeight: "600", fontSize: 13 },
-  resultsSection: { marginTop: 6 },
+  resultsSection: { marginTop: 8 },
   resultsHeader: {
     flexDirection: "row",
     justifyContent: "space-between",
@@ -696,15 +1339,27 @@ const styles = StyleSheet.create({
     color: "#475569",
     letterSpacing: 0.8,
   },
+  metaBadgeRow: { flexDirection: "row", alignItems: "center", gap: 8 },
+  sourceTag: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: "#1D4ED8",
+    backgroundColor: "#EFF6FF",
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
   speedTag: { fontSize: 12, fontWeight: "700", color: "#059669" },
-  hsrpCard: {
-    flexDirection: "row",
+  interactiveCard: {
     backgroundColor: "#FFFFFF",
-    borderRadius: 14,
+    borderRadius: 16,
     borderWidth: 2,
     borderColor: "#0F172A",
     overflow: "hidden",
-    marginBottom: 10,
+    marginBottom: 12,
+  },
+  hsrpTopRow: {
+    flexDirection: "row",
   },
   hsrpBand: {
     width: 44,
@@ -722,15 +1377,75 @@ const styles = StyleSheet.create({
     borderColor: "#93C5FD",
   },
   hsrpInd: { color: "#FFFFFF", fontWeight: "800", fontSize: 11 },
-  hsrpBody: { flex: 1, paddingVertical: 14, paddingHorizontal: 16 },
+  hsrpBody: { flex: 1, paddingVertical: 12, paddingHorizontal: 14 },
   hsrpPlate: {
     fontSize: 25,
     fontWeight: "800",
     color: "#0F172A",
     letterSpacing: 1.3,
   },
-  hsrpMeta: { marginTop: 4, fontSize: 13, fontWeight: "600", color: "#64748B" },
-  copiedMeta: { color: "#15803D", fontWeight: "700" },
+  hsrpMeta: { marginTop: 3, fontSize: 12.5, fontWeight: "600", color: "#475569" },
+  editRow: { flexDirection: "row", alignItems: "center", gap: 8 },
+  editInput: {
+    flex: 1,
+    borderWidth: 1.5,
+    borderColor: "#1D4ED8",
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    fontSize: 18,
+    fontWeight: "800",
+    color: "#0F172A",
+  },
+  saveEditBtn: {
+    backgroundColor: "#059669",
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 8,
+  },
+  saveEditText: { color: "#FFFFFF", fontWeight: "800", fontSize: 13 },
+  segmentRow: {
+    flexDirection: "row",
+    borderTopWidth: 1,
+    borderBottomWidth: 1,
+    borderColor: "#E2E8F0",
+    backgroundColor: "#F8FAFC",
+  },
+  segmentChip: {
+    flex: 1,
+    alignItems: "center",
+    paddingVertical: 7,
+    borderRightWidth: 1,
+    borderRightColor: "#E2E8F0",
+  },
+  segmentLabel: { fontSize: 9.5, fontWeight: "800", color: "#64748B", letterSpacing: 0.5 },
+  segmentValue: { fontSize: 13.5, fontWeight: "800", color: "#0F172A", marginTop: 1 },
+  cardActionsBar: {
+    flexDirection: "row",
+    padding: 8,
+    gap: 6,
+    backgroundColor: "#FFFFFF",
+  },
+  cardActionBtn: {
+    flex: 1,
+    backgroundColor: "#F1F5F9",
+    paddingVertical: 8,
+    borderRadius: 8,
+    alignItems: "center",
+  },
+  cardActionBtnSuccess: { backgroundColor: "#DCFCE7" },
+  cardActionText: { fontSize: 11.5, fontWeight: "700", color: "#1E293B" },
+  cardActionTextSuccess: { color: "#15803D" },
+  rawInspectorWrap: { marginBottom: 10 },
+  rawToggleRow: { alignItems: "center", paddingVertical: 6 },
+  rawToggleText: { fontSize: 12, fontWeight: "700", color: "#64748B" },
+  rawBox: {
+    backgroundColor: "#0F172A",
+    borderRadius: 10,
+    padding: 10,
+    marginTop: 4,
+  },
+  rawLineText: { color: "#CBD5E1", fontSize: 11.5, fontFamily: "monospace" },
   newScanFullBtn: {
     backgroundColor: "#059669",
     borderRadius: 12,

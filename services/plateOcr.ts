@@ -17,7 +17,14 @@ interface NativeMlKitModule {
 
 export interface DetectedPlate {
   formatted: string;
+  compact: string;
+  stateCode: string;
   stateName: string;
+  rtoCode: string;
+  series: string;
+  regNumber: string;
+  isBharatSeries: boolean;
+  rawMatch: string;
 }
 
 const INDIAN_STATES: Record<string, string> = {
@@ -85,6 +92,83 @@ function fixLetters(str: string): string {
     .replace(/8/g, "B");
 }
 
+function matchExactCandidate(cleaned: string, rawSource: string): DetectedPlate | null {
+  if (cleaned.length < 6 || cleaned.length > 10) return null;
+  if (!/[A-Z]/.test(cleaned) || !/[0-9]/.test(cleaned)) return null;
+
+  // Bharat Series: e.g., 22BH1234AA
+  const bhMatch = cleaned.match(
+    /^([0-9OILS]{2})(BH)([0-9OILZSBQ]{4})([A-Z0-9]{1,2})$/
+  );
+  if (bhMatch) {
+    const yy = fixDigits(bhMatch[1]);
+    const num = fixDigits(bhMatch[3]);
+    const series = fixLetters(bhMatch[4]);
+    const formatted = `${yy} BH ${num} ${series}`;
+    return {
+      formatted,
+      compact: `${yy}BH${num}${series}`,
+      stateCode: yy,
+      stateName: INDIAN_STATES.BH,
+      rtoCode: "BH",
+      series,
+      regNumber: num,
+      isBharatSeries: true,
+      rawMatch: rawSource,
+    };
+  }
+
+  // Standard Indian HSRP with 4-digit registration number (e.g., OD02BP2697, KA41ER4547)
+  const std4Match = cleaned.match(
+    /^([A-Z01258]{2})([0-9OILZSBQ]{1,2})([A-Z01258]{1,3}?)([0-9OILZSBQ]{4})$/
+  );
+  if (std4Match) {
+    const stateCode = fixLetters(std4Match[1]);
+    const rtoCode = fixDigits(std4Match[2]).padStart(2, "0");
+    const series = fixLetters(std4Match[3]);
+    const regNumber = fixDigits(std4Match[4]);
+    if (INDIAN_STATES[stateCode]) {
+      return {
+        formatted: `${stateCode} ${rtoCode} ${series} ${regNumber}`,
+        compact: `${stateCode}${rtoCode}${series}${regNumber}`,
+        stateCode,
+        stateName: INDIAN_STATES[stateCode],
+        rtoCode,
+        series,
+        regNumber,
+        isBharatSeries: false,
+        rawMatch: rawSource,
+      };
+    }
+  }
+
+  // Older 1-to-3-digit registration numbers
+  const stdShortMatch = cleaned.match(
+    /^([A-Z01258]{2})([0-9OILZSBQ]{1,2})([A-Z01258]{1,3})([0-9OILZSBQ]{1,3})$/
+  );
+  if (stdShortMatch) {
+    const stateCode = fixLetters(stdShortMatch[1]);
+    const rtoCode = fixDigits(stdShortMatch[2]).padStart(2, "0");
+    const series = fixLetters(stdShortMatch[3]);
+    const regNumber = fixDigits(stdShortMatch[4]);
+    if (INDIAN_STATES[stateCode]) {
+      return {
+        formatted: `${stateCode} ${rtoCode} ${series} ${regNumber}`,
+        compact: `${stateCode}${rtoCode}${series}${regNumber}`,
+        stateCode,
+        stateName: INDIAN_STATES[stateCode],
+        rtoCode,
+        series,
+        regNumber,
+        isBharatSeries: false,
+        rawMatch: rawSource,
+      };
+    }
+  }
+
+  return null;
+}
+
 export function parseIndianPlate(rawText: string): DetectedPlate | null {
   const upper = rawText.toUpperCase().replace(/^IND\b/i, "");
   const cleanedFull = upper.replace(/[^A-Z0-9]/g, "");
@@ -93,66 +177,64 @@ export function parseIndianPlate(rawText: string): DetectedPlate | null {
       ? cleanedFull.slice(3)
       : cleanedFull;
 
-  const candidates = [
+  const baseCandidates = [
     strippedInd,
     cleanedFull,
-    ...(upper.match(/[A-Z0-9]{6,11}/g) || []),
+    ...(upper.match(/[A-Z0-9]{6,13}/g) || []),
   ];
 
-  for (const cleaned of candidates) {
-    if (cleaned.length < 6 || cleaned.length > 11) continue;
-    if (!/[A-Z]/.test(cleaned) || !/[0-9]/.test(cleaned)) continue;
-
-    // Bharat Series: e.g., 22BH1234AA
-    const bhMatch = cleaned.match(
-      /^([0-9OILS]{2})(BH)([0-9OILZSBQ]{4})([A-Z0-9]{1,2})$/
-    );
-    if (bhMatch) {
-      const yy = fixDigits(bhMatch[1]);
-      const num = fixDigits(bhMatch[3]);
-      const series = fixLetters(bhMatch[4]);
-      return {
-        formatted: `${yy} BH ${num} ${series}`,
-        stateName: INDIAN_STATES.BH,
-      };
+  // Expand with edge-trimmed variants so HSRP hologram/rivet noise
+  // (e.g. "F0DO2BP2697" or "eKA 41ER 4547") is stripped automatically
+  const expanded: string[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (s: string) => {
+    if (s.length >= 6 && s.length <= 10 && !seen.has(s)) {
+      seen.add(s);
+      expanded.push(s);
     }
+  };
 
-    // Standard Indian HSRP with 4-digit registration number
-    const std4Match = cleaned.match(
-      /^([A-Z01258]{2})([0-9OILZSBQ]{1,2})([A-Z01258]{1,3}?)([0-9OILZSBQ]{4})$/
-    );
-    if (std4Match) {
-      const stateCode = fixLetters(std4Match[1]);
-      const rtoCode = fixDigits(std4Match[2]).padStart(2, "0");
-      const series = fixLetters(std4Match[3]);
-      const number = fixDigits(std4Match[4]);
-      if (INDIAN_STATES[stateCode]) {
-        return {
-          formatted: `${stateCode} ${rtoCode} ${series} ${number}`,
-          stateName: INDIAN_STATES[stateCode],
-        };
-      }
+  for (const base of baseCandidates) {
+    pushUnique(base);
+    if (base.length >= 7) {
+      pushUnique(base.slice(1));
+      pushUnique(base.slice(0, -1));
     }
-
-    // Older 1-to-3-digit registration numbers
-    const stdShortMatch = cleaned.match(
-      /^([A-Z01258]{2})([0-9OILZSBQ]{1,2})([A-Z01258]{1,3})([0-9OILZSBQ]{1,3})$/
-    );
-    if (stdShortMatch) {
-      const stateCode = fixLetters(stdShortMatch[1]);
-      const rtoCode = fixDigits(stdShortMatch[2]).padStart(2, "0");
-      const series = fixLetters(stdShortMatch[3]);
-      const number = fixDigits(stdShortMatch[4]);
-      if (INDIAN_STATES[stateCode]) {
-        return {
-          formatted: `${stateCode} ${rtoCode} ${series} ${number}`,
-          stateName: INDIAN_STATES[stateCode],
-        };
-      }
+    if (base.length >= 8) {
+      pushUnique(base.slice(2));
+      pushUnique(base.slice(1, -1));
+    }
+    if (base.length >= 9) {
+      pushUnique(base.slice(3));
     }
   }
 
+  for (const candidate of expanded) {
+    const match = matchExactCandidate(candidate, rawText.trim());
+    if (match) return match;
+  }
+
   return null;
+}
+
+export function buildPlateFromManualEdit(input: string): DetectedPlate {
+  const parsed = parseIndianPlate(input);
+  if (parsed) return parsed;
+
+  const clean = input.toUpperCase().replace(/[^A-Z0-9 ]/g, "").trim();
+  const compact = clean.replace(/\s+/g, "");
+  const prefix = compact.slice(0, 2);
+  return {
+    formatted: clean || "CUSTOM PLATE",
+    compact: compact || "CUSTOM",
+    stateCode: prefix || "--",
+    stateName: INDIAN_STATES[prefix] || "Custom / Unverified Format",
+    rtoCode: compact.slice(2, 4) || "--",
+    series: compact.slice(4, 6) || "--",
+    regNumber: compact.slice(6) || "--",
+    isBharatSeries: false,
+    rawMatch: input,
+  };
 }
 
 export async function scanImageWithMlKit(imageUri: string): Promise<{
