@@ -114,7 +114,6 @@ export default function App() {
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [historyQuery, setHistoryQuery] = useState<string>("");
 
-  const lastRecordedRef = useRef<{ plate: string; ts: number }>({ plate: "", ts: 0 });
   const strokeRef = useRef<DrawPoint[]>([]);
   const drawEnabledRef = useRef<boolean>(drawEnabled);
   const photoUriRef = useRef<string | null>(photoUri);
@@ -159,16 +158,7 @@ export default function App() {
     source: ScanSource
   ) => {
     if (!plates.length) return;
-    const primary = plates[0];
     const now = Date.now();
-    if (
-      source === "Live Camera" &&
-      lastRecordedRef.current.plate === primary.formatted &&
-      now - lastRecordedRef.current.ts < 4000
-    ) {
-      return;
-    }
-    lastRecordedRef.current = { plate: primary.formatted, ts: now };
     Vibration.vibrate(45);
 
     const newEntries: HistoryEntry[] = plates.map((p, idx) => ({
@@ -189,7 +179,7 @@ export default function App() {
     });
   };
 
-  // Continuous real-time scanning loop when Live Camera tab is active
+  // Silent single-shot auto-capture loop: locks on first valid plate and switches off automatically
   useEffect(() => {
     if (mode !== "live" || !liveActive || !permission?.granted) return;
 
@@ -203,6 +193,7 @@ export default function App() {
           const frame = await cameraRef.current.takePictureAsync({
             quality: 0.45,
             skipProcessing: true,
+            shutterSound: false,
           });
           if (frame?.uri && !cancelled) {
             const res = await scanImageWithMlKit(frame.uri);
@@ -210,10 +201,15 @@ export default function App() {
             if (!cancelled) {
               setLastLatencyMs(res.latencyMs);
               if (res.plates.length > 0) {
-                setDetectedPlates(res.plates);
+                // Stop scanning immediately and keep only the first plate detected
+                cancelled = true;
+                const firstPlate = [res.plates[0]];
+                setLiveActive(false);
+                setDetectedPlates(firstPlate);
                 setRawLines(res.rawLines);
                 setLastSource("Live Camera");
-                await recordMatches(res.plates, res.latencyMs, "Live Camera");
+                await recordMatches(firstPlate, res.latencyMs, "Live Camera");
+                return;
               }
             }
           }
@@ -245,7 +241,6 @@ export default function App() {
     setEditingIndex(null);
     setShowRawInspector(false);
     setCopiedId(null);
-    lastRecordedRef.current = { plate: "", ts: 0 };
     if (mode === "live") {
       setLiveActive(true);
     }
@@ -257,9 +252,11 @@ export default function App() {
       const snap = await cameraRef.current.takePictureAsync({
         quality: 0.9,
         skipProcessing: true,
+        shutterSound: false,
       });
       if (snap?.uri) {
         setTorchOn(false);
+        setLiveActive(false);
         setMode("photo");
         setDrawEnabled(true);
         setDrawnRegions([]);
@@ -638,11 +635,16 @@ export default function App() {
                   style={styles.cameraView}
                   facing="back"
                   enableTorch={torchOn}
+                  animateShutter={false}
                   mute={true}
                 />
                 <View style={styles.reticleOverlay} pointerEvents="none">
                   <View style={styles.reticleBox}>
-                    <Text style={styles.reticleLabel}>ALIGN NUMBER PLATE HERE</Text>
+                    <Text style={styles.reticleLabel}>
+                      {liveActive
+                        ? "ALIGN NUMBER PLATE HERE"
+                        : "CAPTURED \u2022 TAP NEW SCAN"}
+                    </Text>
                   </View>
                 </View>
                 <View style={styles.cameraControls}>
@@ -651,10 +653,17 @@ export default function App() {
                       styles.camPill,
                       liveActive ? styles.pillGreen : styles.pillSlate,
                     ]}
-                    onPress={() => setLiveActive((v) => !v)}
+                    onPress={() => {
+                      if (!liveActive) {
+                        setDetectedPlates([]);
+                        setRawLines([]);
+                        setLastLatencyMs(null);
+                      }
+                      setLiveActive((v) => !v);
+                    }}
                   >
                     <Text style={styles.camPillText}>
-                      {liveActive ? "Auto: ON" : "Paused"}
+                      {liveActive ? "Auto: ON" : "Auto: OFF"}
                     </Text>
                   </TouchableOpacity>
                   <TouchableOpacity
